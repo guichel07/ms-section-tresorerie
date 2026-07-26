@@ -1,7 +1,7 @@
 {
   "name": "ms-section-tresorerie",
   "private": false,
-  "version": "v1.0.0",
+  "version": "v1.0.1",
   "type": "module",
   "main": "./dist/section-tresorerie.js",
   "module": "./dist/section-tresorerie.js",
