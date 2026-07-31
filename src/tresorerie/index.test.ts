@@ -258,4 +258,94 @@ describe('Tresorerie', () => {
     expect(root.querySelector('#treso-sheet-overlay')).toBeNull();
     expect(onMovementCreate).not.toHaveBeenCalled();
   });
+
+  it('toggles the AI assistant panel open and closed', () => {
+    const view = new Tresorerie(root);
+    view.render({ movements });
+
+    expect(root.querySelector('.treso-ai-chat-wrap')).toBeNull();
+    root.querySelector<HTMLElement>('#treso-ai-toggle')!.click();
+    expect(root.querySelector('.treso-ai-chat-wrap')).not.toBeNull();
+
+    root.querySelector<HTMLElement>('#treso-ai-close')!.click();
+    expect(root.querySelector('.treso-ai-chat-wrap')).toBeNull();
+  });
+
+  it('sends a question to the AI callback with the full history and live movements context', async () => {
+    const askTresorerieAi = vi.fn().mockResolvedValue('Le solde est de 8000 F.');
+    const view = new Tresorerie(root);
+    view.render({ movements, askTresorerieAi });
+
+    root.querySelector<HTMLElement>('#treso-ai-toggle')!.click();
+    root.querySelector<HTMLTextAreaElement>('#treso-ai-input')!.value = 'quel est le solde ?';
+    root.querySelector<HTMLElement>('#treso-ai-send')!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(askTresorerieAi).toHaveBeenCalledWith(
+      [{ role: 'user', content: 'quel est le solde ?' }],
+      expect.objectContaining({ movements: expect.any(Array) })
+    );
+    const panel = root.querySelector('#treso-ai-messages')!;
+    expect(panel.textContent).toContain('quel est le solde ?');
+    expect(panel.textContent).toContain('Le solde est de 8000 F.');
+  });
+
+  it('shows an error with a retry button when the AI call fails, and retry resends the same question', async () => {
+    const askTresorerieAi = vi.fn().mockRejectedValueOnce(new Error('down')).mockResolvedValueOnce('Ça marche.');
+    const view = new Tresorerie(root);
+    view.render({ movements, askTresorerieAi });
+
+    root.querySelector<HTMLElement>('#treso-ai-toggle')!.click();
+    root.querySelector<HTMLTextAreaElement>('#treso-ai-input')!.value = 'test';
+    root.querySelector<HTMLElement>('#treso-ai-send')!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(root.querySelector('.treso-ai-error')).not.toBeNull();
+
+    root.querySelector<HTMLElement>('#treso-ai-retry')!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(askTresorerieAi).toHaveBeenCalledTimes(2);
+    expect(root.querySelector('.treso-ai-error')).toBeNull();
+    expect(root.querySelector('#treso-ai-messages')?.textContent).toContain('Ça marche.');
+  });
+
+  it('renders markdown bold from the AI answer and escapes any raw HTML', async () => {
+    const askTresorerieAi = vi.fn().mockResolvedValue('Le solde est de **8000 F** <script>alert(1)</script>.');
+    const view = new Tresorerie(root);
+    view.render({ movements, askTresorerieAi });
+
+    root.querySelector<HTMLElement>('#treso-ai-toggle')!.click();
+    root.querySelector<HTMLTextAreaElement>('#treso-ai-input')!.value = 'test';
+    root.querySelector<HTMLElement>('#treso-ai-send')!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const assistantMsg = root.querySelector('.treso-ai-msg-assistant')!;
+    expect(assistantMsg.querySelector('strong')?.textContent).toBe('8000 F');
+    expect(assistantMsg.querySelector('script')).toBeNull();
+    expect(assistantMsg.textContent).toContain('<script>alert(1)</script>');
+  });
+
+  it('resets the conversation without closing the panel', async () => {
+    const askTresorerieAi = vi.fn().mockResolvedValue('Le solde est de 8000 F.');
+    const view = new Tresorerie(root);
+    view.render({ movements, askTresorerieAi });
+
+    root.querySelector<HTMLElement>('#treso-ai-toggle')!.click();
+    root.querySelector<HTMLTextAreaElement>('#treso-ai-input')!.value = 'test';
+    root.querySelector<HTMLElement>('#treso-ai-send')!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(root.querySelector('#treso-ai-messages')?.textContent).toContain('Le solde est de 8000 F.');
+
+    root.querySelector<HTMLElement>('#treso-ai-reset')!.click();
+
+    expect(root.querySelector('.treso-ai-chat-wrap')).not.toBeNull();
+    expect(root.querySelectorAll('.treso-ai-msg')).toHaveLength(0);
+  });
 });

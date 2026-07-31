@@ -5,18 +5,67 @@ import {
   type Movement,
   type MovementType,
 } from '../balance';
+import type { TresorerieChatContext, TresorerieChatMessage } from '../ai';
 
 export interface TresorerieOptions {
   movements: Movement[];
   onMovementCreate?: (movement: Movement) => void;
+  /** IA conversationnelle ou repli local par mot-clé — reçoit l'historique complet (dernier message = la question en cours). */
+  askTresorerieAi?: (history: TresorerieChatMessage[], context: TresorerieChatContext) => Promise<string>;
 }
 
 type RequiredField = 'amount' | 'label';
+
+/** Échappe le texte libre (saisie utilisateur, réponse IA) avant injection dans innerHTML — évite toute casse XSS. */
+function escapeHtml(text: string): string {
+  const div = document.createElement('div');
+  div.textContent = text;
+  return div.innerHTML;
+}
+
+/** Rend le markdown minimal (gras **texte**) des réponses IA — échappe d'abord tout le texte, donc sans risque XSS. */
+function renderChatMarkdown(text: string): string {
+  return escapeHtml(text).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+}
+
+const CUSTOM_STYLES_ID = 'tresorerie-custom-styles';
+
+function injectCustomStyles(): void {
+  if (document.getElementById(CUSTOM_STYLES_ID)) return;
+  const style = document.createElement('style');
+  style.id = CUSTOM_STYLES_ID;
+  style.textContent = `
+    .treso-toolbar { display: flex; justify-content: flex-end; margin-bottom: 10px; }
+    .treso-body { display: flex; gap: 16px; align-items: flex-start; }
+    /* Le panneau IA réutilise .client-sidebar : largeur 400px, fond papier, transition du design system. */
+    .treso-ai-chat-wrap { display: flex; flex-direction: column; max-height: calc(100vh - 64px); }
+    .treso-ai-messages { flex: 1 1 auto; min-height: 60px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 4px 0; }
+    .treso-ai-msg { padding: 8px 11px; border-radius: 11px; font-size: 12.5px; line-height: 1.45; white-space: pre-wrap; max-width: 92%; }
+    .treso-ai-msg-user { align-self: flex-end; background: var(--clay-bright); color: #fff; }
+    .treso-ai-msg-assistant { align-self: flex-start; background: var(--paper-deep); color: var(--ink); }
+    .treso-ai-loading { display: flex; gap: 4px; align-items: center; padding: 10px 14px; }
+    .treso-ai-loading span { width: 5px; height: 5px; border-radius: 50%; background: var(--ink-muted); animation: tresoAiBounce 1s infinite ease-in-out; }
+    .treso-ai-loading span:nth-child(2) { animation-delay: .15s; }
+    .treso-ai-loading span:nth-child(3) { animation-delay: .3s; }
+    @keyframes tresoAiBounce { 0%, 80%, to { opacity: .3; transform: scale(.8); } 40% { opacity: 1; transform: scale(1); } }
+    .treso-ai-error { margin: 0 0 8px; padding: 8px 10px; border-radius: 9px; background: #b23a3324; color: var(--rust); font-size: 11.5px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .treso-ai-retry-btn { border: none; background: var(--rust); color: #fff; border-radius: 7px; padding: 4px 9px; font-size: 11px; cursor: pointer; flex-shrink: 0; }
+    .treso-ai-input-row { display: flex; gap: 8px; padding-top: 10px; border-top: 1px solid var(--paper-line); flex-shrink: 0; }
+    .treso-ai-input-row textarea { flex: 1; resize: none; border: 1.5px solid var(--paper-line); border-radius: 9px; padding: 7px 9px; font-family: inherit; font-size: 12px; color: var(--ink); }
+    .treso-ai-input-row button { flex-shrink: 0; }
+  `;
+  document.head.appendChild(style);
+}
 
 export class Tresorerie {
   private readonly el: HTMLElement;
   private movements: Movement[] = [];
   private onMovementCreate?: (movement: Movement) => void;
+  private askTresorerieAi?: (history: TresorerieChatMessage[], context: TresorerieChatContext) => Promise<string>;
+  private aiPanelOpen = false;
+  private aiMessages: TresorerieChatMessage[] = [];
+  private aiLoading = false;
+  private aiError: string | null = null;
   private eventsBound = false;
 
   private draftType: MovementType = 'entree';
@@ -27,8 +76,11 @@ export class Tresorerie {
   }
 
   render(options: TresorerieOptions): void {
+    injectCustomStyles();
+
     this.movements = options.movements;
     this.onMovementCreate = options.onMovementCreate;
+    this.askTresorerieAi = options.askTresorerieAi;
 
     this.el.innerHTML = `
       <div class="section-view" id="section-tresorerie">
@@ -47,7 +99,15 @@ export class Tresorerie {
           <button class="btn-entree" id="treso-new-entree">↓ Nouvelle entrée</button>
           <button class="btn-sortie" id="treso-new-sortie">↑ Nouvelle sortie</button>
         </div>
-        <div class="treso-list" id="treso-list"></div>
+        <div class="treso-toolbar">
+          <button class="btn-cancel" id="treso-ai-toggle" type="button">🤖 Assistant IA</button>
+        </div>
+        <div class="treso-body">
+          <div style="flex:1; min-width:0;">
+            <div class="treso-list" id="treso-list"></div>
+          </div>
+          <aside class="client-sidebar" id="treso-ai-panel-mount"></aside>
+        </div>
         <div id="treso-sheet-mount"></div>
         <div id="treso-viewer-mount"></div>
       </div>
@@ -55,6 +115,7 @@ export class Tresorerie {
 
     this.renderBalance();
     this.renderList();
+    this.renderAiPanel();
     this.bindEvents();
   }
 
@@ -70,6 +131,103 @@ export class Tresorerie {
     if (subEl) {
       const count = this.movements.length;
       subEl.textContent = `${count} mouvement${count > 1 ? 's' : ''} enregistré${count > 1 ? 's' : ''}`;
+    }
+  }
+
+  private renderAiPanel(): void {
+    const mount = this.el.querySelector<HTMLElement>('#treso-ai-panel-mount');
+    if (!mount) return;
+
+    if (!this.aiPanelOpen) {
+      mount.innerHTML = '';
+      return;
+    }
+
+    const messagesHtml =
+      this.aiMessages.length === 0
+        ? '<div class="no-results"><span class="mark">Pose une question, ex : "quel est le solde ?"</span></div>'
+        : this.aiMessages.map((m) => `<div class="treso-ai-msg treso-ai-msg-${m.role}">${renderChatMarkdown(m.content)}</div>`).join('');
+
+    mount.innerHTML = `
+      <div class="treso-ai-chat-wrap">
+        <div class="cs-head">
+          <div class="avatar">🤖</div>
+          <div class="cs-head-info"><h3 class="cs-name">Assistant Trésorerie</h3></div>
+          <button type="button" class="cs-close-btn" id="treso-ai-reset" aria-label="Effacer la conversation" title="Effacer la conversation">🗑</button>
+          <button type="button" class="cs-close-btn" id="treso-ai-close" aria-label="Fermer">✕</button>
+        </div>
+        <div class="treso-ai-messages" id="treso-ai-messages">
+          ${messagesHtml}
+          ${this.aiLoading ? '<div class="treso-ai-msg treso-ai-msg-assistant treso-ai-loading"><span></span><span></span><span></span></div>' : ''}
+        </div>
+        ${
+          this.aiError
+            ? `<div class="treso-ai-error">${escapeHtml(this.aiError)}<button type="button" id="treso-ai-retry" class="treso-ai-retry-btn">Réessayer</button></div>`
+            : ''
+        }
+        <div class="treso-ai-input-row">
+          <textarea id="treso-ai-input" rows="2" placeholder="Ex : quel est le solde ?" ${this.aiLoading ? 'disabled' : ''}></textarea>
+          <button type="button" id="treso-ai-send" class="btn-confirm" ${this.aiLoading ? 'disabled' : ''}>Envoyer</button>
+        </div>
+      </div>
+    `;
+
+    const list = mount.querySelector<HTMLElement>('#treso-ai-messages');
+    if (list) list.scrollTop = list.scrollHeight;
+  }
+
+  private toggleAiPanel(): void {
+    this.aiPanelOpen = !this.aiPanelOpen;
+    this.renderAiPanel();
+  }
+
+  private closeAiPanel(): void {
+    this.aiPanelOpen = false;
+    this.renderAiPanel();
+  }
+
+  private resetAiConversation(): void {
+    this.aiMessages = [];
+    this.aiError = null;
+    this.renderAiPanel();
+  }
+
+  private async sendAiMessage(text: string): Promise<void> {
+    const trimmed = text.trim();
+    if (!trimmed || this.aiLoading) return;
+
+    if (!this.askTresorerieAi) {
+      this.aiError = 'Assistant IA non disponible.';
+      this.renderAiPanel();
+      return;
+    }
+
+    this.aiMessages.push({ role: 'user', content: trimmed });
+    const input = this.el.querySelector<HTMLTextAreaElement>('#treso-ai-input');
+    if (input) input.value = '';
+    await this.runAiRequest();
+  }
+
+  private async retryAiMessage(): Promise<void> {
+    if (this.aiLoading) return;
+    await this.runAiRequest();
+  }
+
+  private async runAiRequest(): Promise<void> {
+    if (!this.askTresorerieAi) return;
+
+    this.aiError = null;
+    this.aiLoading = true;
+    this.renderAiPanel();
+
+    try {
+      const answer = await this.askTresorerieAi([...this.aiMessages], { movements: this.movements });
+      this.aiMessages.push({ role: 'assistant', content: answer });
+    } catch {
+      this.aiError = "La réponse de l'assistant a échoué — réessaie.";
+    } finally {
+      this.aiLoading = false;
+      this.renderAiPanel();
     }
   }
 
@@ -338,6 +496,32 @@ export class Tresorerie {
         return;
       }
 
+      if (target.closest('#treso-ai-toggle')) {
+        this.toggleAiPanel();
+        return;
+      }
+
+      if (target.closest('#treso-ai-close')) {
+        this.closeAiPanel();
+        return;
+      }
+
+      if (target.closest('#treso-ai-reset')) {
+        this.resetAiConversation();
+        return;
+      }
+
+      if (target.closest('#treso-ai-send')) {
+        const input = this.el.querySelector<HTMLTextAreaElement>('#treso-ai-input');
+        void this.sendAiMessage(input?.value ?? '');
+        return;
+      }
+
+      if (target.closest('#treso-ai-retry')) {
+        void this.retryAiMessage();
+        return;
+      }
+
       const sheetMount =
         this.el.querySelector<HTMLElement>('#treso-sheet-mount');
 
@@ -397,6 +581,14 @@ export class Tresorerie {
       if (target.id !== 'treso-proof-file') return;
       const mount = this.el.querySelector<HTMLElement>('#treso-sheet-mount');
       if (mount) this.handleProofFile(mount, target.files?.[0]);
+    });
+
+    this.el.addEventListener('keydown', (e) => {
+      const target = e.target as HTMLElement;
+      if (target.id === 'treso-ai-input' && e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        void this.sendAiMessage((target as HTMLTextAreaElement).value);
+      }
     });
   }
 }
